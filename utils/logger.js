@@ -85,6 +85,69 @@ export const logger = {
     debug: (message, meta) => write("debug", message, meta)
 };
 
+const MAX_IP_LENGTH = 128;
+
+const normalizeIp = (value) => {
+    if (typeof value !== "string") {
+        return undefined;
+    }
+
+    let ip = value.trim();
+
+    if (!ip || ip.length > MAX_IP_LENGTH) {
+        return undefined;
+    }
+
+    if (ip.startsWith("[")) {
+        // "[2001:db8::1]:443" -> "2001:db8::1"
+        const end = ip.indexOf("]");
+
+        if (end !== -1) {
+            ip = ip.slice(1, end);
+        }
+    } else if (ip.split(":").length === 2) {
+        // "203.0.113.7:51234" -> "203.0.113.7"
+        const [host, port] = ip.split(":");
+
+        if (/^\d+$/.test(port)) {
+            ip = host;
+        }
+    }
+
+    if (ip.startsWith("::ffff:")) {
+        ip = ip.slice(7);
+    }
+
+    return ip || undefined;
+};
+
+/**
+ * Best known client address. The forwarding headers come first so that logs
+ * show the real caller when the API sits behind a proxy or tunnel (Tailscale
+ * Funnel, Cloudflare, nginx). Falls back to the socket address.
+ */
+export const clientIp = (req) => {
+    const forwarded = req?.headers?.["x-forwarded-for"];
+    const chain = Array.isArray(forwarded) ? forwarded.join(",") : forwarded;
+
+    if (typeof chain === "string") {
+        for (const entry of chain.split(",")) {
+            const ip = normalizeIp(entry);
+
+            if (ip) {
+                return ip;
+            }
+        }
+    }
+
+    return (
+        normalizeIp(req?.headers?.["x-real-ip"]) ??
+        normalizeIp(req?.ip) ??
+        normalizeIp(req?.socket?.remoteAddress) ??
+        "unknown"
+    );
+};
+
 /**
  * Request bound logger. Request/user context is read lazily so logs written
  * after auth middleware still carry the authenticated user id.
@@ -94,7 +157,7 @@ export const createRequestLogger = (req, requestId) => {
         requestId,
         method: req.method,
         path: req.originalUrl,
-        ip: req.ip,
+        ip: clientIp(req),
         userId: req.user?.id ? String(req.user.id) : undefined
     });
 

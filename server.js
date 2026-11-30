@@ -5,7 +5,7 @@ import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
 import fileRoute from "./routes/Fileroute.js";
 import requestLogger from "./utils/requestLogger.js";
-import { logger } from "./utils/logger.js";
+import { clientIp, logger } from "./utils/logger.js";
 dotenv.config();
 
 let app = express();
@@ -23,6 +23,7 @@ app.use("/", fileRoute);
 
 app.get("/", (req, res) => {
     req.log.debug("Health check requested", {
+        ip: clientIp(req),
         socketIp: req.socket.remoteAddress,
         forwardedFor: req.headers["x-forwarded-for"]
     });
