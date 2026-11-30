@@ -1,10 +1,12 @@
-const createUserGate = ({ max, message }) => {
+const createUserGate = ({ max, message, kind }) => {
     const active = new Map();
 
     return (req, res, next) => {
         const key = req.user?.id;
 
         if (!key) {
+            req.log?.warn("Concurrency gate rejected request: missing user");
+
             return res.status(401).json({
                 status: false,
                 message: "Please login first"
@@ -14,6 +16,12 @@ const createUserGate = ({ max, message }) => {
         const running = active.get(key) ?? 0;
 
         if (running >= max) {
+            req.log?.warn("Concurrency limit hit", {
+                kind,
+                activeRequests: running,
+                max
+            });
+
             res.set("Retry-After", "10");
             return res.status(429).json({
                 status: false,
@@ -49,11 +57,13 @@ const createUserGate = ({ max, message }) => {
 };
 
 export const downloadConcurrency = createUserGate({
+    kind: "download",
     max: 2,
     message: "You already have downloads running. Wait for one to finish."
 });
 
 export const uploadConcurrency = createUserGate({
+    kind: "upload",
     max: 2,
     message: "You already have uploads running. Wait for one to finish."
 });

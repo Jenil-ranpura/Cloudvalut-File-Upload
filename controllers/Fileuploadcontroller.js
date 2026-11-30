@@ -12,6 +12,8 @@ const FileUpload = async (req, res) => {
 
     try {
         if (!req.file) {
+            req.log.warn("Upload rejected: no file in request");
+
             await req.releaseUploadReservation();
 
             return res.status(400).json({
@@ -41,6 +43,13 @@ const FileUpload = async (req, res) => {
 
         await req.commitUploadReservation(fileSize);
 
+        req.log.info("File uploaded", {
+            fileId: String(newFile._id),
+            fileName: newFile.originalname,
+            size: newFile.size,
+            mimetype: newFile.mimetype
+        });
+
         return res.status(201).json({
             status: true,
             message: "File uploaded successfully",
@@ -53,22 +62,41 @@ const FileUpload = async (req, res) => {
             }
         });
     } catch (err) {
-        console.error("File Upload Error:", err);
+        req.log.error("File upload failed", {
+            err,
+            fileId: newFile ? String(newFile._id) : undefined,
+            fileName: req.file?.originalname,
+            size: req.file?.size
+        });
 
         if (newFile) {
             try {
                 await FileModel.deleteOne({ _id: newFile._id });
+
+                req.log.debug("Removed file metadata after failed upload", {
+                    fileId: String(newFile._id)
+                });
             } catch (deleteErr) {
-                console.error("Failed to delete file metadata:", deleteErr);
+                req.log.error("Failed to delete file metadata", {
+                    err: deleteErr,
+                    fileId: String(newFile._id)
+                });
             }
         }
 
         if (req.file?.path) {
             try {
                 await fs.unlink(req.file.path);
+
+                req.log.debug("Removed uploaded file from disk after failure", {
+                    storedName: req.file.filename
+                });
             } catch (unlinkErr) {
                 if (unlinkErr.code !== "ENOENT") {
-                    console.error("Failed to delete physical file:", unlinkErr);
+                    req.log.error("Failed to delete physical file", {
+                        err: unlinkErr,
+                        storedName: req.file.filename
+                    });
                 }
             }
         }
@@ -76,7 +104,9 @@ const FileUpload = async (req, res) => {
         try {
             await req.releaseUploadReservation();
         } catch (releaseErr) {
-            console.error("Failed to release storage reservation:", releaseErr);
+            req.log.error("Failed to release storage reservation", {
+                err: releaseErr
+            });
         }
 
         if (res.headersSent || res.destroyed) {
@@ -98,6 +128,10 @@ const FileDelete = async (req, res) => {
         });
 
         if (!file) {
+            req.log.warn("Delete rejected: file not found for this user", {
+                fileId: req.params.id
+            });
+
             const error = new Error("File not found");
             error.statusCode = 404;
 
@@ -131,8 +165,12 @@ const FileDelete = async (req, res) => {
         );
 
         if (quota.matchedCount === 0) {
-            console.error(
-                `Storage not released for file ${file._id}: user ${req.user.id} no longer exists`
+            req.log.error(
+                "Storage not released: user no longer exists",
+                {
+                    fileId: String(file._id),
+                    size: file.size
+                }
             );
         }
 
@@ -145,8 +183,17 @@ const FileDelete = async (req, res) => {
 
         await fs.unlink(filePath).catch((err) => {
             if (err.code !== "ENOENT") {
-                console.error(`Failed to delete physical file ${filePath}:`, err);
+                req.log.error("Failed to delete physical file", {
+                    err,
+                    fileId: String(file._id)
+                });
             }
+        });
+
+        req.log.info("File deleted", {
+            fileId: String(file._id),
+            fileName: file.originalname,
+            size: file.size
         });
 
         return res.status(200).json({
@@ -154,7 +201,10 @@ const FileDelete = async (req, res) => {
             message: "File deleted successfully"
         });
     } catch (err) {
-        console.error("File Delete Error:", err);
+        req.log.error("File deletion failed", {
+            err,
+            fileId: req.params.id
+        });
 
         return res.status(err.statusCode || 500).json({
             status: false,
@@ -171,6 +221,10 @@ const FileDownload = async (req, res) => {
         }).lean();
 
         if (!file) {
+            req.log.warn("Download rejected: file not found for this user", {
+                fileId: req.params.id
+            });
+
             const error = new Error("File not found");
             error.statusCode = 404;
 
@@ -187,6 +241,11 @@ const FileDownload = async (req, res) => {
         try {
             await fs.access(filePath);
         } catch {
+            req.log.error("File metadata exists but the stored file is missing", {
+                fileId: String(file._id),
+                storedName: path.basename(file.storagekey)
+            });
+
             const error = new Error("File is missing from storage");
             error.statusCode = 404;
 
@@ -202,15 +261,30 @@ const FileDownload = async (req, res) => {
 
         return res.download(filePath, file.originalname, (err) => {
             if (!err) {
+                req.log.info("File downloaded", {
+                    fileId: String(file._id),
+                    fileName: file.originalname,
+                    size: file.size
+                });
+
                 return;
             }
 
             if (res.headersSent) {
+                req.log.warn("Download interrupted after headers were sent", {
+                    err,
+                    fileId: String(file._id)
+                });
+
                 res.end();
                 return;
             }
 
-            console.error("File Download Error:", err);
+            req.log.error("File download failed", {
+                err,
+                fileId: String(file._id),
+                fileName: file.originalname
+            });
 
             res.status(500).json({
                 status: false,
@@ -218,7 +292,10 @@ const FileDownload = async (req, res) => {
             });
         });
     } catch (err) {
-        console.error("File Download Error:", err);
+        req.log.error("File download failed", {
+            err,
+            fileId: req.params.id
+        });
 
         return res.status(err.statusCode || 500).json({
             status: false,
@@ -263,6 +340,14 @@ const getFiles = async (req, res) => {
             FileModel.countDocuments(filter)
         ]);
 
+        req.log.info("Files listed", {
+            page,
+            limit,
+            returned: files.length,
+            totalFiles,
+            search: search || undefined
+        });
+
         return res.status(200).json({
             status: true,
             message: "Files fetched successfully",
@@ -276,7 +361,7 @@ const getFiles = async (req, res) => {
             files
         });
     } catch (err) {
-        console.error("Get Files Error:", err);
+        req.log.error("Failed to list files", { err });
 
         return res.status(500).json({
             status: false,
@@ -292,6 +377,8 @@ const getStorageUsage = async (req, res) => {
             .lean();
 
         if (!user) {
+            req.log.warn("Storage usage requested for a missing user");
+
             return res.status(404).json({
                 status: false,
                 message: "User not found"
@@ -306,6 +393,13 @@ const getStorageUsage = async (req, res) => {
             0,
             storage_quota - storage_used - storage_reserved
         );
+
+        req.log.debug("Storage usage fetched", {
+            storageQuota: storage_quota,
+            storageUsed: storage_used,
+            storageReserved: storage_reserved,
+            storageRemaining: storage_remaining
+        });
 
         return res.status(200).json({
             status: true,
@@ -322,7 +416,7 @@ const getStorageUsage = async (req, res) => {
             }
         });
     } catch (err) {
-        console.error("Storage Usage Error:", err);
+        req.log.error("Failed to fetch storage usage", { err });
 
         return res.status(500).json({
             status: false,

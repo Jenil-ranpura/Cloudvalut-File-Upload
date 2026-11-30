@@ -71,6 +71,10 @@ const quotaUpload = async (req, res, next) => {
     const declared = Number(req.headers["x-upload-size"]);
 
     if (!Number.isSafeInteger(declared) || declared <= 0) {
+        req.log?.warn("Upload rejected: invalid declared size", {
+            declaredSize: req.headers["x-upload-size"]
+        });
+
         return res.status(400).json({
             status: false,
             message: "Invalid upload size"
@@ -106,17 +110,28 @@ const quotaUpload = async (req, res, next) => {
             const userExists = await UserModel.exists({ _id: req.user.id });
 
             if (!userExists) {
+                req.log?.warn("Upload rejected: user no longer exists");
+
                 return res.status(404).json({
                     status: false,
                     message: "User not found"
                 });
             }
 
+            req.log?.warn("Upload rejected: insufficient storage", {
+                declaredSize: declared
+            });
+
             return res.status(413).json({
                 status: false,
                 message: "Insufficient storage available"
             });
         }
+
+        req.log?.debug("Upload storage reserved", {
+            declaredSize: declared,
+            preservedStorage: user.preservedStorage
+        });
 
         let reservationState = "reserved";
         req.uploadReservationSize = declared;
@@ -131,8 +146,18 @@ const quotaUpload = async (req, res, next) => {
             try {
                 await releaseReservation(req.user.id, declared);
                 reservationState = "released";
+
+                req.log?.debug("Upload storage reservation released", {
+                    declaredSize: declared
+                });
             } catch (err) {
                 reservationState = "unknown";
+
+                req.log?.error("Failed to release upload reservation", {
+                    err,
+                    declaredSize: declared
+                });
+
                 throw err;
             }
         };
@@ -172,15 +197,35 @@ const quotaUpload = async (req, res, next) => {
                 );
             } catch (err) {
                 reservationState = "unknown";
+
+                req.log?.error("Failed to commit upload reservation", {
+                    err,
+                    declaredSize: declared,
+                    actualSize
+                });
+
                 throw err;
             }
 
             if (!updatedUser) {
                 reservationState = "reserved";
+
+                req.log?.error("Upload reservation commit did not match any user", {
+                    declaredSize: declared,
+                    actualSize
+                });
+
                 throw new Error("Failed to commit upload reservation");
             }
 
             reservationState = "committed";
+
+            req.log?.debug("Upload storage committed", {
+                declaredSize: declared,
+                actualSize,
+                usedStorage: updatedUser.usedStorage
+            });
+
             return updatedUser;
         };
 
@@ -199,10 +244,18 @@ const quotaUpload = async (req, res, next) => {
 
         upload.single("myFile")(req, res, async (err) => {
             if (err || req.uploadAborted) {
+                req.log?.warn("Upload failed while receiving the file", {
+                    aborted: req.uploadAborted,
+                    responseDestroyed: res.destroyed,
+                    reason: err?.message
+                });
+
                 try {
                     await req.releaseUploadReservation();
                 } catch (releaseErr) {
-                    console.error("Reservation release failed:", releaseErr);
+                    req.log?.error("Reservation release failed", {
+                        err: releaseErr
+                    });
                 }
 
                 if (req.uploadAborted || res.destroyed) {
@@ -213,13 +266,17 @@ const quotaUpload = async (req, res, next) => {
                     err instanceof multer.MulterError &&
                     err.code === "LIMIT_FILE_SIZE"
                 ) {
+                    req.log?.warn("Upload rejected: file exceeds reserved size", {
+                        declaredSize: declared
+                    });
+
                     return res.status(413).json({
                         status: false,
                         message: "File exceeds reserved upload size"
                     });
                 }
 
-                console.error("Multer error:", err);
+                req.log?.error("Multer rejected the upload", { err });
 
                 return res.status(400).json({
                     status: false,
@@ -230,12 +287,12 @@ const quotaUpload = async (req, res, next) => {
             next();
         });
     } catch (err) {
-        console.error("Quota middleware error:", err);
+        req.log?.error("Quota middleware error", { err });
 
         try {
             await req.releaseUploadReservation?.();
         } catch (releaseErr) {
-            console.error("Reservation release failed:", releaseErr);
+            req.log?.error("Reservation release failed", { err: releaseErr });
         }
 
         next(err);
